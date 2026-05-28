@@ -3,29 +3,31 @@ from tensorflow.keras import layers, models
 import numpy as np
 import os
 import logging
-from tensorflow.keras.preprocessing.image import load_img, img_to_array, ImageDataGenerator
+from tensorflow.keras.preprocessing.image import load_img, img_to_array
 from sklearn.utils import shuffle
 
 # ================= CONFIG =================
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 IMG_SIZE = (224, 224)
-BATCH_SIZE = 32  # Tăng lên một chút để Triplet Loss hiệu quả hơn
+BATCH_SIZE = 32
 EPOCHS = 50
 
+P = 4
+K = 8
+
 current_dir = os.path.dirname(os.path.abspath(__file__))
-data_dir = os.path.join(current_dir, 'processed_data')
+data_dir = os.path.join(current_dir, 'dataset')
 model_path = os.path.join(current_dir, 'face_auth_model_facenet.h5')
-history_path = os.path.join(current_dir, 'history.pkl')
 
 
 # ================= LOAD DATA =================
 def load_data(data_dir):
-    images, labels, mssv_list = [], [], []
-    for label, mssv in enumerate(os.listdir(data_dir)):
+    images, labels = [], []
+
+    for label, mssv in enumerate(sorted(os.listdir(data_dir))):
         mssv_dir = os.path.join(data_dir, mssv)
         if os.path.isdir(mssv_dir):
-            mssv_list.append(mssv)
             for filename in os.listdir(mssv_dir):
                 if filename.lower().endswith(('.jpg', '.jpeg', '.png')):
                     path = os.path.join(mssv_dir, filename)
@@ -33,33 +35,68 @@ def load_data(data_dir):
                     img = img_to_array(img) / 255.0
                     images.append(img)
                     labels.append(label)
-    return np.array(images), np.array(labels), mssv_list
+
+    return np.array(images), np.array(labels)
 
 
 logging.info("Đang load dữ liệu...")
-images, labels, mssv_list = load_data(data_dir)
+images, labels = load_data(data_dir)
 
-# Split trước khi sort để đảm bảo Val set khách quan
-train_idx = int(0.8 * len(images))
 images, labels = shuffle(images, labels, random_state=42)
 
-train_images, val_images = images[:train_idx], images[train_idx:]
-train_labels, val_labels = labels[:train_idx], labels[train_idx:]
+# ================= GROUP DATA =================
+def group_by_label(images, labels):
+    data = {}
+    for img, label in zip(images, labels):
+        if label not in data:
+            data[label] = []
+        data[label].append(img)
+    return data
 
-# Sắp xếp lại train để hỗ trợ việc tạo batch có Positive pairs
-s_idx = np.argsort(train_labels)
-train_images, train_labels = train_images[s_idx], train_labels[s_idx]
+grouped_data = group_by_label(images, labels)
+all_labels = list(grouped_data.keys())
+
+
+# ================= CUSTOM GENERATOR =================
+def triplet_generator():
+    while True:
+        batch_images = []
+        batch_labels = []
+
+        selected_labels = np.random.choice(all_labels, size=P)
+
+        for label in selected_labels:
+            imgs = grouped_data[label]
+
+            if len(imgs) < K:
+                chosen = np.random.choice(len(imgs), size=K, replace=True)
+            else:
+                chosen = np.random.choice(len(imgs), size=K, replace=False)
+
+            for idx in chosen:
+                batch_images.append(imgs[idx])
+                batch_labels.append(label)
+
+        yield np.array(batch_images), np.array(batch_labels)
 
 
 # ================= MODEL =================
 def create_model():
-    base = tf.keras.applications.MobileNetV2(input_shape=(224, 224, 3), include_top=False, weights='imagenet')
-    base.trainable = False
+    base = tf.keras.applications.MobileNetV2(
+        input_shape=(224, 224, 3),
+        include_top=False,
+        weights='imagenet'
+    )
+
+    # 🔥 Unfreeze 1 phần
+    base.trainable = True
+    for layer in base.layers[:-30]:
+        layer.trainable = False
 
     x = base.output
     x = layers.GlobalAveragePooling2D()(x)
-    x = layers.Dense(128, activation=None)(x)  # Trích xuất đặc trưng
-    output = layers.Lambda(lambda x: tf.math.l2_normalize(x, axis=1))(x)  # Chuẩn hóa L2 quan trọng nhất
+    x = layers.Dense(128)(x)
+    output = layers.Lambda(lambda x: tf.math.l2_normalize(x, axis=1))(x)
 
     return models.Model(inputs=base.input, outputs=output)
 
@@ -67,10 +104,10 @@ def create_model():
 model = create_model()
 
 
-# ================= TRIPLET LOSS (ROBUST) =================
-def triplet_loss(y_true, y_pred, margin=0.2):
+# ================= TRIPLET LOSS =================
+def triplet_loss(y_true, y_pred, margin=0.3):  # 🔥 tăng margin
     labels = tf.cast(y_true, tf.int32)
-    # Tính khoảng cách an toàn chống NaN
+
     dot_product = tf.matmul(y_pred, tf.transpose(y_pred))
     square_norm = tf.reduce_sum(tf.square(y_pred), axis=1, keepdims=True)
     distances = tf.maximum(square_norm - 2.0 * dot_product + tf.transpose(square_norm), 1e-16)
@@ -84,28 +121,20 @@ def triplet_loss(y_true, y_pred, margin=0.2):
     return tf.reduce_mean(tf.maximum(hardest_pos - hardest_neg + margin, 0.0))
 
 
-# ================= COMPILE & TRAIN =================
-# Dùng lr thấp (1e-5) để ổn định giai đoạn đầu
-model.compile(optimizer=tf.keras.optimizers.Adam(1e-5), loss=triplet_loss)
-
-datagen = ImageDataGenerator(
-    rotation_range=15,
-    width_shift_range=0.1,
-    height_shift_range=0.1,
-    horizontal_flip=True,
-    brightness_range=[0.8, 1.2]
+# ================= TRAIN =================
+model.compile(
+    optimizer=tf.keras.optimizers.Adam(1e-5),
+    loss=triplet_loss
 )
 
-# Callback
 callbacks = [
-    tf.keras.callbacks.EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True),
-    tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=4)
+    tf.keras.callbacks.EarlyStopping(monitor='loss', patience=10, restore_best_weights=True),
 ]
 
 logging.info("Bắt đầu train...")
 history = model.fit(
-    datagen.flow(train_images, train_labels, batch_size=BATCH_SIZE, shuffle=False),  # shuffle=False để giữ cụm label
-    validation_data=(val_images, val_labels),
+    triplet_generator(),
+    steps_per_epoch=50,
     epochs=EPOCHS,
     callbacks=callbacks
 )
